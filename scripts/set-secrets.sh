@@ -9,7 +9,7 @@ FILE="${1:-.env.secrets}"
 REF=ohfjvvllqlkbxduslypl
 [ -f "$FILE" ] || { echo "Missing $FILE (copy .env.secrets.example)"; exit 1; }
 
-SERVER_KEYS="STRIPE_SECRET_KEY STRIPE_WEBHOOK_SECRET ANTHROPIC_API_KEY CLOUDINARY_CLOUD_NAME CLOUDINARY_API_KEY CLOUDINARY_API_SECRET"
+SERVER_KEYS="STRIPE_SECRET_KEY STRIPE_WEBHOOK_SECRET STRIPE_PORTAL_CONFIGURATION ANTHROPIC_API_KEY CLOUDINARY_CLOUD_NAME CLOUDINARY_API_KEY CLOUDINARY_API_SECRET"
 TMP=$(mktemp); trap 'rm -f "$TMP"' EXIT; chmod 600 "$TMP"
 
 val() { grep -E "^$1=" "$FILE" | tail -1 | cut -d= -f2- | sed -E 's/^["'\'']|["'\'']$//g'; }
@@ -21,27 +21,29 @@ done
 
 # Safety: secret and publishable key must be the same Stripe account and mode.
 sk=$(val STRIPE_SECRET_KEY || true); pk=$(val VITE_STRIPE_PUBLISHABLE_KEY || true)
-if [ -n "$sk" ] && [ -n "$pk" ]; then
-  [ "${sk:3:4}" = "${pk:3:4}" ] || { echo "Stripe keys mix test/live (${sk:0:7} vs ${pk:0:7})"; exit 1; }
-  [ "${sk:8:10}" = "${pk:8:10}" ] || { echo "Stripe keys are from different accounts"; exit 1; }
+# This script targets the live GHITV project. Local sandbox files must stay local.
+if [[ -n "$sk" || -n "$pk" ]] || grep -q '^STRIPE_' "$TMP"; then
+  if [[ "$sk" != sk_live_* || "$pk" != pk_live_* || "${sk:8:16}" != "${pk:8:16}" ]] ||
+     ! grep -q '^STRIPE_WEBHOOK_SECRET=whsec_' "$TMP" ||
+     ! grep -q '^STRIPE_PORTAL_CONFIGURATION=bpc_' "$TMP"; then
+    echo "Production requires matching live keys, webhook secret and portal configuration."
+    exit 1
+  fi
 fi
 
 if [ -s "$TMP" ]; then
   echo "Supabase secrets: $(cut -d= -f1 "$TMP" | tr '\n' ' ')"
   supabase secrets set --project-ref "$REF" --env-file "$TMP"
   # Functions read secrets at boot; redeploy the ones that cache them.
-  for f in createStripePaymentIntent distributeTransactionFees; do
+  for f in createCheckoutSession createBillingPortalSession createStripePaymentIntent distributeTransactionFees; do
     supabase functions deploy "$f" --project-ref "$REF" --use-api
   done
   supabase functions deploy stripeWebhook --project-ref "$REF" --use-api --no-verify-jwt
 fi
 
 if [ -n "$pk" ]; then
-  echo "Vercel: VITE_STRIPE_PUBLISHABLE_KEY (production + preview)"
-  for env in production preview; do
-    vercel env rm VITE_STRIPE_PUBLISHABLE_KEY "$env" --yes --scope globe-house >/dev/null 2>&1 || true
-    printf '%s' "$pk" | vercel env add VITE_STRIPE_PUBLISHABLE_KEY "$env" --scope globe-house
-  done
+  echo "Vercel: VITE_STRIPE_PUBLISHABLE_KEY (production)"
+  printf '%s' "$pk" | vercel env add VITE_STRIPE_PUBLISHABLE_KEY production --force --yes --scope globe-house
   echo "Redeploy Vercel so the new key is built in."
 fi
 echo "Done."

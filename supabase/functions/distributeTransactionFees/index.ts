@@ -41,7 +41,7 @@ serve(async (req) => {
       return Response.json({ skipped: true, reason: `Status is ${tx.status}, expected succeeded` });
     }
 
-    if (tx.platform_fee != null && tx.merchant_payout != null && tx.stripe_transfer_id) {
+    if (tx.platform_fee != null && tx.merchant_payout != null) {
       return Response.json({ skipped: true, reason: 'Already distributed' });
     }
 
@@ -96,6 +96,11 @@ serve(async (req) => {
     let stripeTransferId = '';
     if (transferGroup) {
       try {
+        const intent = await stripe.paymentIntents.retrieve(tx.stripe_payment_intent_id);
+        const chargeId = typeof intent.latest_charge === 'string' ? intent.latest_charge : intent.latest_charge?.id;
+        if (!chargeId || intent.status !== 'succeeded' || intent.amount_received !== grossAmount) {
+          throw new Error('Payment does not match transaction');
+        }
         // Transfer merchant payout to merchant's connected account
         if (tx.merchant_id) {
           const merchants = await base44.asServiceRole.entities.Merchant.filter({ id: tx.merchant_id });
@@ -103,6 +108,7 @@ serve(async (req) => {
           if (merchant?.stripe_account_id) {
             const merchantTransfer = await stripe.transfers.create({
               amount: merchantPayout,
+              source_transaction: chargeId,
               currency: tx.currency || 'usd',
               transfer_group: transferGroup,
               destination: merchant.stripe_account_id,
@@ -111,7 +117,7 @@ serve(async (req) => {
                 merchant_id: tx.merchant_id,
                 type: 'merchant_payout',
               },
-            });
+            }, { idempotencyKey: `merchant-${tx.stripe_payment_intent_id}` });
             stripeTransferId = merchantTransfer.id;
             console.log(`Merchant transfer created: ${merchantTransfer.id} → ${merchant.stripe_account_id}`);
           }
@@ -124,6 +130,7 @@ serve(async (req) => {
           if (creator?.stripe_account_id) {
             const creatorTransfer = await stripe.transfers.create({
               amount: creatorCommissionAmount,
+              source_transaction: chargeId,
               currency: tx.currency || 'usd',
               transfer_group: transferGroup,
               destination: creator.stripe_account_id,
@@ -132,12 +139,12 @@ serve(async (req) => {
                 creator_id: tx.creator_id,
                 type: 'creator_commission',
               },
-            });
+            }, { idempotencyKey: `creator-${tx.stripe_payment_intent_id}` });
             console.log(`Creator transfer created: ${creatorTransfer.id} → ${creator.stripe_account_id}`);
           }
         }
       } catch (transferErr) {
-        console.error('Stripe transfer error:', transferErr.message);
+        throw transferErr;
       }
     }
 
@@ -187,7 +194,7 @@ serve(async (req) => {
     });
 
   } catch (error) {
-    console.error('Distribute transaction fees error:', error);
-    return Response.json({ error: error.message }, { status: 500 });
+    console.error('Distribute transaction fees error:');
+    return Response.json({ error: 'Payment service unavailable. Please try again later.' }, { status: 500 });
   }
 });

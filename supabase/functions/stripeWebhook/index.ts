@@ -1,6 +1,6 @@
 import { createClientFromRequest, serve } from '../_shared/base44.ts';
 import Stripe from 'npm:stripe@17.5.0';
-import { serviceClient } from '../_shared/viewer.ts';
+import { customerTable, liveMode, serviceClient } from '../_shared/viewer.ts';
 
 // Checked per request (not at boot) so a missing key returns a readable JSON error with CORS
 // headers instead of crashing the worker, which browsers report as a vague CORS failure.
@@ -28,9 +28,11 @@ serve(async (req) => {
     try {
       event = await stripe.webhooks.constructEventAsync(body, signature, webhookSecret);
     } catch (err) {
-      console.error('Webhook signature verification failed:', err.message);
+      console.error('Webhook signature verification failed:');
       return Response.json({ error: 'Invalid signature' }, { status: 400 });
     }
+
+    if (event.livemode !== liveMode) return Response.json({ ignored: true });
 
     // Viewer tiers: memberships, title purchases and rentals (see createCheckoutSession).
     if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
@@ -44,14 +46,18 @@ serve(async (req) => {
 
     // BuyScreen product purchases. Viewer-tier payments and membership invoices are handled
     // above and must not create product orders or fee splits.
-    const isViewerPayment = (pi: Stripe.PaymentIntent) => Boolean(pi.metadata?.gh_kind || pi.invoice);
+    const isProductPayment = (pi: Stripe.PaymentIntent) =>
+      !pi.metadata?.gh_kind && !pi.invoice && pi.transfer_group?.startsWith('buyscreen_') &&
+      pi.transfer_group === pi.metadata?.transfer_group;
 
-    if (event.type === 'payment_intent.succeeded' && !isViewerPayment(event.data.object)) {
+    if (event.type === 'payment_intent.succeeded' && isProductPayment(event.data.object)) {
       const pi = event.data.object;
       const md = pi.metadata || {};
 
-      // Create Order record (existing behavior)
-      await base44.asServiceRole.entities.Order.create({
+      // A retried delivery must refer to the same order and fee split.
+      const db = serviceClient();
+      const { error: orderError } = await db.from('order').upsert({
+        id: pi.id,
         user_email: md.user_email || '',
         customer_name: md.user_name || '',
         product_name: md.product_name || '',
@@ -63,9 +69,11 @@ serve(async (req) => {
         trigger_timestamp: parseFloat(md.trigger_timestamp) || 0,
         status: 'completed'
       });
+      if (orderError) throw orderError;
 
       // Create Transaction record for split-payment distribution
-      const tx = await base44.asServiceRole.entities.Transaction.create({
+      const { error: txError } = await db.from('transaction').upsert({
+        id: pi.id,
         stripe_payment_intent_id: pi.id,
         customer_email: md.user_email || '',
         customer_name: md.user_name || '',
@@ -78,25 +86,21 @@ serve(async (req) => {
         currency: pi.currency,
         status: 'succeeded',
         metadata: JSON.stringify({ transfer_group: md.transfer_group || '' }),
+      }, { onConflict: 'id', ignoreDuplicates: true });
+      if (txError) throw txError;
+      await base44.asServiceRole.functions.invoke('distributeTransactionFees', {
+        transaction_id: pi.id,
       });
-
-      // Trigger fee distribution + Stripe Connect transfers
-      try {
-        await base44.asServiceRole.functions.invoke('distributeTransactionFees', {
-          transaction_id: tx.id
-        });
-      } catch (distErr) {
-        console.error('Fee distribution failed:', distErr.message);
-      }
 
       console.log('Transaction + Order created for payment:', pi.id);
     }
 
-    if (event.type === 'payment_intent.payment_failed' && !isViewerPayment(event.data.object)) {
+    if (event.type === 'payment_intent.payment_failed' && isProductPayment(event.data.object)) {
       const pi = event.data.object;
       const md = pi.metadata || {};
 
-      await base44.asServiceRole.entities.Order.create({
+      const { error } = await serviceClient().from('order').upsert({
+        id: pi.id,
         user_email: md.user_email || '',
         customer_name: md.user_name || '',
         product_name: md.product_name || '',
@@ -107,7 +111,8 @@ serve(async (req) => {
         episode_id: md.episode_id || '',
         trigger_timestamp: parseFloat(md.trigger_timestamp) || 0,
         status: 'failed'
-      });
+      }, { onConflict: 'id', ignoreDuplicates: true });
+      if (error) throw error;
 
       console.log('Failed payment recorded:', pi.id);
     }
@@ -115,8 +120,8 @@ serve(async (req) => {
     return Response.json({ received: true });
 
   } catch (error) {
-    console.error('Webhook error:', error);
-    return Response.json({ error: error.message }, { status: 500 });
+    console.error('Webhook error:');
+    return Response.json({ error: 'Payment service unavailable. Please try again later.' }, { status: 500 });
   }
 });
 
@@ -160,7 +165,7 @@ async function syncSubscription(sub: Stripe.Subscription) {
   const customerId = typeof sub.customer === 'string' ? sub.customer : sub.customer.id;
   let userId = sub.metadata.user_id;
   if (!userId) {
-    const { data } = await sb.from('stripe_customer').select('user_id').eq('customer_id', customerId).maybeSingle();
+    const { data } = await sb.from(customerTable).select('user_id').eq('customer_id', customerId).maybeSingle();
     userId = data?.user_id;
   }
   if (!userId) { console.error('No user for subscription', sub.id); return; }

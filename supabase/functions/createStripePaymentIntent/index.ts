@@ -1,3 +1,5 @@
+import { resolveOffer } from '../_shared/offer.ts';
+import { serviceClient } from '../_shared/viewer.ts';
 import { createClientFromRequest, serve } from '../_shared/base44.ts';
 import Stripe from 'npm:stripe@17.5.0';
 
@@ -17,31 +19,23 @@ serve(async (req) => {
     let user = null;
     try { user = await base44.auth.me(); } catch (_) { /* not logged in */ }
 
-    const {
-      amount,
-      currency,
-      product_name,
-      product_description,
-      episode_id,
-      trigger_timestamp,
-      merchant_id,
-      creator_id,
-      product_id,
-      customer_email,
-      customer_name
-    } = await req.json();
-
-    if (!amount || !currency || !product_name) {
-      return Response.json({ error: 'amount, currency, and product_name are required' }, { status: 400 });
+    const input = await req.json();
+    const { episode_id, customer_email, customer_name } = input;
+    if (typeof episode_id !== 'string' || !episode_id) {
+      return Response.json({ error: 'Episode required' }, { status: 400 });
     }
-
-    const amountInCents = Math.round(amount * 100);
+    const { data: episode, error } = await serviceClient().from('episode')
+      .select('triggers').eq('id', episode_id).eq('status', 'published').maybeSingle();
+    if (error) throw error;
+    const offer = resolveOffer(episode?.triggers, input);
+    if (!offer) return Response.json({ error: 'Offer unavailable or price changed. Refresh and try again.' }, { status: 409 });
+    const { amountInCents, product_name, product_description, trigger_timestamp, merchant_id, creator_id, product_id } = offer;
     const transferGroup = `buyscreen_${Date.now()}_${product_name.slice(0, 20).replace(/\s+/g, '_')}`;
 
     // Create a payment intent with a transfer group so we can split the payment
     const paymentIntent = await stripe.paymentIntents.create({
       amount: amountInCents,
-      currency: currency.toLowerCase(),
+      currency: 'usd',
       description: `Purchase: ${product_name}`,
       transfer_group: transferGroup,
       metadata: {
@@ -66,7 +60,7 @@ serve(async (req) => {
     });
 
   } catch (error) {
-    console.error('Stripe payment intent error:', error);
-    return Response.json({ error: error.message }, { status: 500 });
+    console.error('Stripe payment intent error:');
+    return Response.json({ error: 'Payment service unavailable. Please try again later.' }, { status: 500 });
   }
 });

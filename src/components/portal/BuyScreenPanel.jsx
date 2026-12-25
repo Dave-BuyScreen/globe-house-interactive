@@ -12,19 +12,23 @@ import QRCodeLauncher from "../ar/QRCodeLauncher";
 // Initialize Stripe with error handling
 let stripePromise = null;
 try {
-  // Must come from the same Stripe account as the STRIPE_SECRET_KEY Edge Function secret.
-  // Fallback is the live key Base44 shipped with.
-  stripePromise = loadStripe(
-    import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY ||
-      'pk_live_51LlEa3D7VxANrcNIwTWcVQBT4QzJDmzhhcRtFnkmdOMPch53F4mpydGhSss4BBbHWIUtkLii5xajtJxR0rkKeTPK00uZC27APs'
-  );
+  const key = import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY;
+  if (key) stripePromise = loadStripe(key);
 } catch (error) {
   console.error('Failed to initialize Stripe:', error);
 }
 
 export default function BuyScreenPanel({ isOpen, trigger, themeColor = "#8B5CF6", onClose, episodeId, episodeTitle }) {
   const [showAR, setShowAR] = useState(false);
-  const [showCheckout, setShowCheckout] = useState(false);
+  const [checkoutTrigger, setCheckoutTrigger] = useState(null);
+  const price = String(trigger?.product_price ?? "").trim();
+  const amount = /^\$?\s*(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$/.test(price)
+    ? Number(price.replace(/[$,\s]/g, "")) : 0;
+  const canPay = amount >= 0.50 && amount <= 999999.99;
+  const showCheckout = canPay && checkoutTrigger === trigger;
+  React.useEffect(() => {
+    if (!isOpen) setCheckoutTrigger(null);
+  }, [isOpen]);
   const queryClient = useQueryClient();
 
   const { data: user } = useQuery({
@@ -167,24 +171,24 @@ export default function BuyScreenPanel({ isOpen, trigger, themeColor = "#8B5CF6"
                     <div className="pt-1">
                       <Elements stripe={stripePromise}>
                         <StripeCheckoutForm
-                          amount={parseFloat(trigger?.product_price?.replace(/[^0-9.]/g, '') || '0')}
+                          amount={amount}
                           currency="usd"
                           productName={trigger?.product_name || ''}
                           productDescription={trigger?.product_description || ''}
                           episodeId={episodeId}
                           triggerTimestamp={trigger?.timestamp}
                           onSuccess={() => {
-                            setShowCheckout(false);
+                            setCheckoutTrigger(null);
                             base44.analytics.track({
                               eventName: "purchase_completed",
                               properties: {
                                 episode_id: episodeId || "",
                                 product_name: trigger?.product_name || "",
-                                amount: parseFloat(trigger?.product_price?.replace(/[^0-9.]/g, '') || '0')
+                                amount: amount
                               }
                             });
                           }}
-                          onCancel={() => setShowCheckout(false)}
+                          onCancel={() => setCheckoutTrigger(null)}
                         />
                       </Elements>
                     </div>
@@ -192,7 +196,7 @@ export default function BuyScreenPanel({ isOpen, trigger, themeColor = "#8B5CF6"
                     <div className="pt-1">
                       <p className="text-[11px] text-red-300">Payment unavailable.</p>
                       <button
-                        onClick={() => setShowCheckout(false)}
+                        onClick={() => setCheckoutTrigger(null)}
                         className="mt-1 text-[11px] text-white/60 underline"
                       >
                         Go back
@@ -204,9 +208,10 @@ export default function BuyScreenPanel({ isOpen, trigger, themeColor = "#8B5CF6"
                     <span className="text-[18px] font-extrabold text-[#E5B84A] leading-none">
                       {trigger?.product_price || ""}
                     </span>
-                    <button
+                    {(canPay || trigger?.shop_url) && <button
                       onClick={() => {
-                        setShowCheckout(true);
+                        if (!canPay) return handleShopClick();
+                        setCheckoutTrigger(trigger);
                         base44.analytics.track({
                           eventName: "checkout_initiated",
                           properties: { episode_id: episodeId || "", product_name: trigger?.product_name || "" }
@@ -214,15 +219,15 @@ export default function BuyScreenPanel({ isOpen, trigger, themeColor = "#8B5CF6"
                       }}
                       className="px-4 py-1.5 rounded-full bg-[#E5B84A] text-black text-[11px] font-bold uppercase tracking-wide hover:bg-[#d4a83f] transition-colors"
                     >
-                      Buy Now
-                    </button>
+                      {canPay ? "Buy Now" : "Open Store"}
+                    </button>}
                   </div>
                 )}
 
                 {/* Secondary actions row */}
                 {!showCheckout && (
                   <div className="flex items-center gap-3 pt-1 border-t border-white/[0.06] mt-1">
-                    {trigger?.shop_url && (
+                    {canPay && trigger?.shop_url && (
                       <button onClick={handleShopClick} className="flex items-center gap-1 text-[10px] text-white/50 hover:text-[#E5B84A] transition-colors">
                         <ExternalLink className="w-3 h-3" /> Store
                       </button>

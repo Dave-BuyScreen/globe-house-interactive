@@ -45,8 +45,6 @@ serve(async (req) => {
         automatic_tax: { enabled: false },
         allow_promotion_codes: false,
         submit_type: 'auto',
-        integration_identifier: 'hosted_mobile_app_0001',
-        origin_context: 'web',
         payment_method_collection: 'always',
         customer,
         client_reference_id: user.id,
@@ -102,8 +100,6 @@ serve(async (req) => {
       automatic_tax: { enabled: false },
       allow_promotion_codes: false,
       submit_type: 'auto',
-      integration_identifier: 'hosted_mobile_app_0001',
-      origin_context: 'web',
       customer,
       client_reference_id: user.id,
       line_items: [{ quantity: 1, price_data: { currency, unit_amount: toCents(price), product_data: { name: label } } }],
@@ -114,7 +110,7 @@ serve(async (req) => {
     });
     return Response.json({ url: session.url });
   } catch (error) {
-    console.error('createCheckoutSession error:', error);
-    return Response.json({ error: (error as Error).message }, { status: 500 });
+    console.error('createCheckoutSession error:');
+    return Response.json({ error: 'Payment service unavailable. Please try again later.' }, { status: 500 });
   }
 });
